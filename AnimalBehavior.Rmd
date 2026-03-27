@@ -1,0 +1,219 @@
+---
+title: "Untitled"
+output: html_document
+date: "2025-11-20"
+---
+
+```{r}
+library(lme4)
+library(lmerTest)
+library(sjPlot)
+library(ggeffects)
+
+biodata<-read.csv("C:/Users/Administrator/Desktop/BIO_375/bean.csv")
+biodata
+```
+
+
+```{r}
+
+# ---------------------------
+# Packages: install if needed
+# ---------------------------
+if(!requireNamespace("lme4",    quietly=TRUE)) install.packages("lme4")
+if(!requireNamespace("lmerTest",quietly=TRUE)) install.packages("lmerTest")
+if(!requireNamespace("sjPlot",  quietly=TRUE)) install.packages("sjPlot")
+if(!requireNamespace("ggeffects",quietly=TRUE)) install.packages("ggeffects")
+if(!requireNamespace("tidyr",   quietly=TRUE)) install.packages("tidyr")
+if(!requireNamespace("dplyr",   quietly=TRUE)) install.packages("dplyr")
+if(!requireNamespace("glmmTMB", quietly=TRUE)) install.packages("glmmTMB")
+if(!requireNamespace("emmeans", quietly=TRUE)) install.packages("emmeans")
+
+library(lme4)
+library(lmerTest)
+library(sjPlot)
+library(ggeffects)
+library(tidyr)
+library(dplyr)
+library(glmmTMB)
+library(emmeans)
+
+# ---------------------------
+# Recreate the wide dataframe
+# (this is taken from the rows you provided)
+# ---------------------------
+df_wide <- data.frame(
+  Index = c(1,10,2,3,4,5,6,7,8,9,11,20,12,13,14),
+  BeanID = c("A1","A10","A2","A3","A4","A5","A6","A7","A8","A9","B1","B10","B2","B3","B4"),
+  Control = c(2,0,4,77,91,77,65,103,36,36,32,72,94,76,46),
+  X150Hz  = c(44,24,19,0,54,37,25,32,3,0,23,61,1,46,10),
+  X250Hz  = c(35,0,11,3,9,7,0,11,0,12,0,0,26,23,0),
+  X500Hz  = c(55,0,0,28,24,24,23,23,12,28,0,1,44,33,0),
+  X750Hz  = c(58,0,30,1,0,0,19,0,7,21,41,1,38,30,1),
+  X1000Hz = c(40,3,31,19,21,21,13,26,6,16,1,0,23,25,0),
+  X1500Hz = c(36,0,30,47,38,0,37,32,8,25,14,51,31,29,0),
+  X2000Hz = c(57,1,0,29,49,46,2,34,0,0,0,0,58,68,0),
+  Weight = c(0.023,0.041,0.046,0.049,0.064,0.097,0.065,0.051,0.056,0.035,0.067,0.030,0.055,0.039,0.061),
+  stringsAsFactors = FALSE
+)
+
+# Quick look
+print(df_wide)
+
+# ---------------------------
+# Convert to long format
+# ---------------------------
+df_long <- df_wide %>%
+  pivot_longer(cols = starts_with(c("Control","X")),
+               names_to = "Freq_label",
+               values_to = "Jumps") %>%
+  # map labels to numeric frequencies (Control -> 0)
+  mutate(
+    Frequency = case_when(
+      Freq_label == "Control" ~ 0,
+      Freq_label == "X150Hz"  ~ 150,
+      Freq_label == "X250Hz"  ~ 250,
+      Freq_label == "X500Hz"  ~ 500,
+      Freq_label == "X750Hz"  ~ 750,
+      Freq_label == "X1000Hz" ~ 1000,
+      Freq_label == "X1500Hz" ~ 1500,
+      Freq_label == "X2000Hz" ~ 2000,
+      TRUE ~ NA_real_
+    ),
+    # Group is the first letter of BeanID (A/B etc)
+    Group = substr(BeanID,1,1),
+    Bean = BeanID
+  ) %>%
+  mutate(
+    Group = as.factor(Group),
+    Bean  = as.factor(Bean),
+    Frequency_f = factor(Frequency, levels = c(0,150,250,500,750,1000,1500,2000))
+  )
+
+# Inspect long data
+print(head(df_long, 16))
+
+# ---------------------------
+# Fit a Poisson GLMM first
+# (random intercept for bean nested in group)
+# ---------------------------
+m_pois <- glmer(Jumps ~ Frequency_f + Weight + (1 | Group/Bean),
+                data = df_long,
+                family = poisson(link = "log"),
+                control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+)
+
+summary(m_pois)
+
+# ---------------------------
+# Check for overdispersion
+# ---------------------------
+overdisp_fun <- function(model) {
+  rdf <- df.residual(model)
+  rp <- residuals(model, type = "pearson")
+  Pearson.chisq <- sum(rp^2)
+  prat <- Pearson.chisq / rdf
+  pval <- pchisq(Pearson.chisq, df = rdf, lower.tail = FALSE)
+  c(chisq = Pearson.chisq, ratio = prat, rdf = rdf, p = pval)
+}
+print(overdisp_fun(m_pois))
+# If ratio >> 1 (e.g. >1.3-1.5) consider NB
+
+# ---------------------------
+# If overdispersed: Negative Binomial GLMM using glmmTMB
+# ---------------------------
+m_nb <- glmmTMB(Jumps ~ Frequency_f + Weight + (1 | Group/Bean),
+                data = df_long,
+                family = nbinom2(link = "log"))
+
+summary(m_nb)
+
+# ---------------------------
+# Compare AIC / choose model
+# ---------------------------
+AIC(m_pois, m_nb)
+
+# ---------------------------
+# Model output table (nice)
+# ---------------------------
+tab_model(m_nb)   # works with glmmTMB; change to m_pois if you prefer
+
+# ---------------------------
+# Estimated marginal means (pairwise freq comparisons)
+# ---------------------------
+emm <- emmeans(m_nb, ~ Frequency_f)
+pairs(emm, adjust = "tukey")
+
+# ---------------------------
+# Predictions for plotting
+# ---------------------------
+pred <- ggpredict(m_nb, terms = "Frequency_f")
+plot(pred)  # quick plot
+
+# Custom ggplot (if you want)
+library(ggplot2)
+pred_df <- as.data.frame(pred)
+ggplot(pred_df, aes(x = x, y = predicted)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.1) +
+  labs(x = "Frequency (Hz)", y = "Predicted number of jumps") +
+  theme_minimal()
+
+# ---------------------------
+# End of script
+# ---------------------------
+
+ 
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r}
+library(glmmTMB)
+
+zi_model <- glmmTMB(
+  Jumps ~ Frequency_f + Weight + (1 | Group/Bean),
+  ziformula = ~1,
+  family = nbinom2,
+  data = df_long
+)
+
+summary(zi_model)
+
+m_slope <- glmmTMB(
+  Jumps ~ Frequency_f + Weight + (1 + Frequency_f | Group/Bean),
+  family = nbinom2,
+  data = df_long
+)
+
+summary(m_slope)
+
+library(glmmTMB)
+
+m_poly <- glmmTMB(
+  Jumps ~ poly(Frequency, 2) + Weight + (1 | Group/Bean),
+  family = nbinom2,
+  data = df_long
+)
+
+summary(m_poly)
+
+library(tidyr)
+library(dplyr)
+library(ggplot2)
+
+```
+
+
+
+```{r}
+
+```
+
+
+```{r}
+
+
+```
